@@ -32,8 +32,11 @@ object Frames {
     private set
 
   @Volatile
-  var info: String = "no frames yet"
+  var info: String = "кадров пока нет"
     private set
+
+  @Volatile
+  var frameListener: ((ByteArray, Int, Int) -> Unit)? = null
 
   fun reset() {
     synchronized(lock) {
@@ -42,7 +45,7 @@ object Frames {
       height = 0
     }
     count = 0
-    info = "no frames yet"
+    info = "кадров пока нет"
   }
 
   /** Copies the frame out of the SDK's buffer, which is only valid during the callback. */
@@ -51,6 +54,8 @@ object Frames {
     val buffer = frame.buffer
     val size = buffer.remaining()
     if (size <= 0) return
+    val listener = frameListener
+    var copyForRecorder: ByteArray? = null
     synchronized(lock) {
       var target = data
       if (target == null || target.size < size) {
@@ -63,9 +68,15 @@ object Frames {
       length = size
       width = frame.width
       height = frame.height
+      if (listener != null && size == frame.width * frame.height * 3 / 2) {
+        copyForRecorder = target.copyOf(size)
+      }
     }
     count += 1
-    info = "${frame.width}x${frame.height}, $size bytes"
+    info = "${frame.width}x${frame.height}, $size байт"
+    if (listener != null && copyForRecorder != null) {
+      listener.invoke(copyForRecorder!!, frame.width, frame.height)
+    }
   }
 
   /**

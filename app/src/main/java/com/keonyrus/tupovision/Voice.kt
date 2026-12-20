@@ -37,7 +37,7 @@ class Stt(private val context: Context, private val callbacks: Callbacks) {
 
   fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-  fun start(languageTag: String) {
+  fun start(languageTag: String, silenceMs: Long = 900L) {
     val current =
         recognizer
             ?: SpeechRecognizer.createSpeechRecognizer(context).also {
@@ -52,7 +52,7 @@ class Stt(private val context: Context, private val callbacks: Callbacks) {
           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
           putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
           // A hint only; recognizers are free to ignore it.
-          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
         }
     active = true
     current.startListening(intent)
@@ -124,7 +124,7 @@ class Tts(context: Context, private val onReady: (Boolean) -> Unit) {
   }
 
   /** Returns false when the engine has no voice for this language. */
-  fun configure(languageTag: String, throughCallAudio: Boolean): Boolean {
+  fun configure(languageTag: String, throughCallAudio: Boolean, speed: Float = 1.1f): Boolean {
     val usage =
         if (throughCallAudio) AudioAttributes.USAGE_VOICE_COMMUNICATION
         else AudioAttributes.USAGE_ASSISTANT
@@ -134,7 +134,7 @@ class Tts(context: Context, private val onReady: (Boolean) -> Unit) {
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build(),
     )
-    engine.setSpeechRate(1.1f)
+    engine.setSpeechRate(speed.coerceIn(0.6f, 1.8f))
     val result = engine.setLanguage(Locale.forLanguageTag(languageTag))
     return result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED
   }
