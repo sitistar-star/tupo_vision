@@ -25,6 +25,7 @@ class KeepAliveService : Service() {
     private const val CHANNEL_ID = "conversation"
     private const val NOTIFICATION_ID = 1001
     private const val ACTION_STOP = "com.keonyrus.tupovision.STOP"
+    private const val ACTION_USER_STOP = "com.keonyrus.tupovision.USER_STOP"
     private const val WAKELOCK_TAG = "TupoVision::Conversation"
     // Backstop for a leaked lock; the normal release is in releaseWakeLock().
     private const val WAKELOCK_TIMEOUT_MS = 3L * 60L * 60L * 1000L
@@ -50,6 +51,10 @@ class KeepAliveService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (intent?.action == ACTION_USER_STOP) {
+      Engine.stop()
+      return START_NOT_STICKY
+    }
     try {
       startForeground(NOTIFICATION_ID, buildNotification(), serviceTypes())
     } catch (e: Exception) {
@@ -99,12 +104,20 @@ class KeepAliveService : Service() {
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+    val stopAction =
+        PendingIntent.getService(
+            this,
+            1,
+            Intent(this, KeepAliveService::class.java).setAction(ACTION_USER_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
     return Notification.Builder(this, CHANNEL_ID)
         .setContentTitle("Tupo Vision is running")
         .setContentText("In a conversation, or on standby for a gesture")
         .setSmallIcon(R.drawable.ic_stat)
         .setOngoing(true)
         .setContentIntent(open)
+        .addAction(Notification.Action.Builder(null, "Stop", stopAction).build())
         .setCategory(Notification.CATEGORY_SERVICE)
         .build()
   }

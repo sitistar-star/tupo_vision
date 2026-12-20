@@ -45,6 +45,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 
 const val DEFAULT_MODEL = "gpt-6.1-sol"
 
@@ -58,6 +60,17 @@ enum class Phase(val label: String) {
   THINKING("Thinking"),
   SPEAKING("Speaking"),
   PAUSED("Paused"),
+}
+
+enum class AssistantMode(val id: String, val label: String, val silenceMs: Long) {
+  NORMAL("normal", "Normal", 900L),
+  TRANSLATOR("translator", "Translator", 1200L),
+  DICTATION("dictation", "Dictation", 3200L);
+
+  companion object {
+    fun fromId(id: String?): AssistantMode =
+        entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: NORMAL
+  }
 }
 
 data class UiState(
@@ -90,6 +103,15 @@ data class UiState(
     val liveMode: Boolean = false,
     val geminiKeySet: Boolean = false,
     val bargeIn: Boolean = true,
+    val mode: AssistantMode = AssistantMode.NORMAL,
+    val cameraAutoSleep: Boolean = true,
+    val cameraIdle: Boolean = false,
+    val cameraPaused: Boolean = false,
+    val mcpUrl: String = "",
+    val mcpTokenSet: Boolean = false,
+    val mcpTools: List<McpToolDef> = emptyList(),
+    val mcpBusy: Boolean = false,
+    val mcpStatus: String = "",
     /** A gesture on the glasses starts and stops the conversation. Not kept across restarts. */
     val standby: Boolean = false,
     val standbyAudio: String = "",
@@ -110,9 +132,11 @@ object Engine {
   private const val META_AI_PACKAGE = "com.facebook.stella"
   private const val MAX_HISTORY = 6
   private const val MAX_LOG = 200
+  private const val MAX_TOOL_ROUNDS = 4
   private const val PHOTO_TIMEOUT_MS = 3000L
   private const val STREAM_WAIT_MS = 10_000L
   private const val GEMINI_KEY = "gemini_api_key"
+  private const val MCP_TOKEN_KEY = "mcp_auth_token"
   // Lighter than the per-question frame: one of these goes up every second.
   private const val LIVE_JPEG_QUALITY = 65
 
@@ -159,6 +183,7 @@ object Engine {
   fun attach(application: Application) {
     app = application
     val prefs = prefs()
+    val savedUrl = prefs.getString("mcp_url", "") ?: ""
     update {
       it.copy(
           signedIn = ChatGptAuth.isSignedIn(app),
@@ -170,12 +195,17 @@ object Engine {
           geminiKeySet = SecureStore.get(app, GEMINI_KEY) != null,
           liveMode = prefs.getBoolean("live_mode", false),
           bargeIn = prefs.getBoolean("barge_in", true),
+          mode = AssistantMode.fromId(prefs.getString("assistant_mode", null)),
+          cameraAutoSleep = prefs.getBoolean("camera_auto_sleep", true),
+          mcpUrl = savedUrl,
+          mcpTokenSet = SecureStore.get(app, MCP_TOKEN_KEY) != null,
           triggerPackage =
               prefs.getString("trigger_package", null) ?: MediaWatch.DEFAULT_TRIGGER,
       )
     }
     refreshEnvironment()
     if (_state.value.signedIn) refreshModels()
+    if (savedUrl.isNotBlank()) refreshMcpTools(silent = true)
   }
 
   /** Re-reads what can change while the app is in the background: installs and permissions. */
@@ -386,6 +416,92 @@ object Engine {
     update { it.copy(geminiKeySet = false) }
     setLiveMode(false)
     log("Gemini key deleted")
+  }
+
+  fun setMode(value: AssistantMode) {
+    update { it.copy(mode = value) }
+    prefs().edit().putString("assistant_mode", value.id).apply()
+    log("Mode: ${value.label}")
+  }
+
+  fun setCameraAutoSleep(value: Boolean) {
+    update { it.copy(cameraAutoSleep = value, cameraIdle = false) }
+    prefs().edit().putBoolean("camera_auto_sleep", value).apply()
+  }
+
+  fun setCameraPaused(value: Boolean) {
+    update { it.copy(cameraPaused = value) }
+    if (!value) live?.wakeCamera()
+    log(if (value) "Camera stream paused" else "Camera stream resumed")
+  }
+
+  fun clearHistory() {
+    history.clear()
+    update { it.copy(question = "", answer = "", partial = "", latencyMs = null) }
+    log("Conversation history cleared")
+  }
+
+  fun setMcpConfig(url: String, token: String) {
+    val cleanUrl = url.trim()
+    val cleanToken = token.trim()
+    prefs().edit().putString("mcp_url", cleanUrl).apply()
+    if (cleanToken.isNotEmpty()) {
+      SecureStore.put(app, MCP_TOKEN_KEY, cleanToken)
+    }
+    update {
+      it.copy(
+          mcpUrl = cleanUrl,
+          mcpTokenSet = SecureStore.get(app, MCP_TOKEN_KEY) != null,
+          mcpStatus = if (cleanUrl.isEmpty()) "" else it.mcpStatus,
+      )
+    }
+    if (cleanUrl.isEmpty()) {
+      update { it.copy(mcpTools = emptyList(), mcpStatus = "MCP disabled") }
+    } else {
+      refreshMcpTools(silent = false)
+    }
+  }
+
+  fun clearMcpConfig() {
+    prefs().edit().remove("mcp_url").apply()
+    SecureStore.put(app, MCP_TOKEN_KEY, null)
+    update {
+      it.copy(mcpUrl = "", mcpTokenSet = false, mcpTools = emptyList(), mcpStatus = "MCP cleared")
+    }
+    log("MCP configuration cleared")
+  }
+
+  fun refreshMcpTools(silent: Boolean = false) {
+    val url = _state.value.mcpUrl.trim()
+    if (url.isEmpty()) {
+      update { it.copy(mcpTools = emptyList(), mcpStatus = "Enter MCP URL first") }
+      return
+    }
+    val token = SecureStore.get(app, MCP_TOKEN_KEY).orEmpty()
+    update { it.copy(mcpBusy = true, mcpStatus = "Connecting...") }
+    scope.launch {
+      try {
+        val loaded = McpClient.fetchTools(url, token)
+        update {
+          it.copy(
+              mcpTools = loaded,
+              mcpBusy = false,
+              mcpStatus = "Connected · ${loaded.size} tools",
+          )
+        }
+        log("MCP connected: ${loaded.joinToString { t -> t.name }}")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        update {
+          it.copy(
+              mcpBusy = false,
+              mcpStatus = "MCP error: ${e.message}",
+          )
+        }
+        if (!silent) log("MCP connection failed: ${e.message}")
+      }
+    }
   }
 
   fun setTriggerPackage(value: String) {
@@ -719,7 +835,7 @@ object Engine {
     if (!voiceActive) return
     update { it.copy(phase = Phase.LISTENING, partial = "") }
     try {
-      stt?.start(speechLanguage())
+      stt?.start(speechLanguage(), _state.value.mode.silenceMs)
     } catch (e: Exception) {
       log("Speech recognition did not start: ${e.message}")
       listenAfter(1000)
@@ -793,7 +909,42 @@ object Engine {
         return
       }
     }
+    val shortcut = handleVoiceShortcut(question)
+    if (shortcut != null) {
+      turnJob =
+          scope.launch {
+            update { it.copy(phase = Phase.SPEAKING, question = question, answer = shortcut, partial = "") }
+            tts?.speak(shortcut)
+            awaitSpeechEnd()
+            listen()
+          }
+      return
+    }
     turnJob = scope.launch { runTurn(question) }
+  }
+
+  private fun handleVoiceShortcut(question: String): String? {
+    val q = question.lowercase().trim().trimEnd('.', '!', '?')
+    val ru = speechLanguage().startsWith("ru", ignoreCase = true)
+    return when {
+      q in setOf("режим переводчика", "включи переводчик", "translator mode") -> {
+        setMode(AssistantMode.TRANSLATOR)
+        if (ru) "Режим переводчика включён." else "Translator mode is on."
+      }
+      q in setOf("режим диктофона", "режим заметок", "диктовка", "dictation mode") -> {
+        setMode(AssistantMode.DICTATION)
+        if (ru) "Режим диктофона включён." else "Dictation mode is on."
+      }
+      q in setOf("обычный режим", "выключи переводчик", "normal mode") -> {
+        setMode(AssistantMode.NORMAL)
+        if (ru) "Обычный режим включён." else "Normal mode is on."
+      }
+      q in setOf("очисти историю", "очистить историю", "новый диалог", "clear history") -> {
+        clearHistory()
+        if (ru) "История очищена." else "History cleared."
+      }
+      else -> null
+    }
   }
 
   private suspend fun runTurn(question: String) {
@@ -809,10 +960,10 @@ object Engine {
       )
     }
 
-    val jpeg = withContext(Dispatchers.Default) { acquireFrame() }
-    val preview = withContext(Dispatchers.Default) { jpeg?.let { Frames.preview(it) } }
+    var activePhoto = withContext(Dispatchers.Default) { acquireFrame() }
+    val preview = withContext(Dispatchers.Default) { activePhoto?.let { Frames.preview(it) } }
     update { it.copy(frame = preview, frameInfo = Frames.info) }
-    if (jpeg == null) log("No frame from the glasses, answering without a picture")
+    if (activePhoto == null) log("No frame from the glasses, answering without a picture")
 
     val answer = StringBuilder()
     val chunker = SentenceChunker()
@@ -830,41 +981,87 @@ object Engine {
 
     try {
       val settings = _state.value
+      val tools = allOpenAiTools()
+      val input = Responses.buildInput(history.toList(), question, activePhoto)
       var forceRefresh = false
       var effort: String? = "low"
-      var tries = 0
-      while (true) {
-        tries += 1
-        try {
-          val token = ChatGptAuth.accessToken(app, forceRefresh)
-          val body =
-              Responses.buildBody(
-                  model = settings.model,
-                  instructions = instructions(jpeg != null),
-                  history = history.toList(),
-                  question = question,
-                  jpeg = jpeg,
-                  reasoningEffort = effort,
-              )
-          Responses.stream(token, body).collect { delta ->
-            answer.append(delta)
-            update { it.copy(answer = answer.toString()) }
-            chunker.push(delta).forEach { say(it) }
+
+      for (round in 0 until MAX_TOOL_ROUNDS) {
+        val roundText = StringBuilder()
+        val toolCalls = ArrayList<ToolCallItem>()
+        var tries = 0
+        while (true) {
+          tries += 1
+          try {
+            val token = ChatGptAuth.accessToken(app, forceRefresh)
+            val body =
+                Responses.buildBodyFromInput(
+                    model = settings.model,
+                    instructions = instructions(activePhoto != null),
+                    input = input,
+                    reasoningEffort = effort,
+                    tools = tools,
+                )
+            Responses.streamEvents(token, body).collect { event ->
+              when (event) {
+                is StreamEvent.TextDelta -> {
+                  roundText.append(event.text)
+                  answer.append(event.text)
+                  update { it.copy(answer = answer.toString()) }
+                  chunker.push(event.text).forEach { say(it) }
+                }
+                is StreamEvent.FunctionCall -> toolCalls.add(event.call)
+              }
+            }
+            break
+          } catch (e: ApiException) {
+            val canRetry = tries < 3 && roundText.isEmpty() && toolCalls.isEmpty()
+            if (canRetry && e.status == 401) {
+              forceRefresh = true
+              continue
+            }
+            val aboutReasoning = (e.message ?: "").contains("reasoning", ignoreCase = true)
+            if (canRetry && e.status == 400 && effort != null && aboutReasoning) {
+              effort = null
+              continue
+            }
+            throw e
           }
-          break
-        } catch (e: ApiException) {
-          val canRetry = tries < 3 && answer.isEmpty()
-          if (canRetry && e.status == 401) {
-            forceRefresh = true
-            continue
+        }
+
+        if (toolCalls.isEmpty()) break
+
+        if (roundText.isNotEmpty()) {
+          input.put(
+              JSONObject()
+                  .put("role", "assistant")
+                  .put(
+                      "content",
+                      JSONArray().put(JSONObject().put("type", "output_text").put("text", roundText.toString())),
+                  ),
+          )
+        }
+        for (call in toolCalls) {
+          val argsObj = runCatching { JSONObject(call.arguments) }.getOrDefault(JSONObject())
+          val (toolOutput, newPhoto) = executeTool(call.name, argsObj, activePhoto)
+          if (newPhoto != null) {
+            activePhoto = newPhoto
+            val freshPreview = withContext(Dispatchers.Default) { Frames.preview(newPhoto) }
+            update { it.copy(frame = freshPreview, frameInfo = Frames.info) }
           }
-          // Not every model takes a reasoning effort; ask again without it.
-          val aboutReasoning = (e.message ?: "").contains("reasoning", ignoreCase = true)
-          if (canRetry && e.status == 400 && effort != null && aboutReasoning) {
-            effort = null
-            continue
-          }
-          throw e
+          input.put(
+              JSONObject()
+                  .put("type", "function_call")
+                  .put("call_id", call.callId)
+                  .put("name", call.name)
+                  .put("arguments", call.arguments),
+          )
+          input.put(
+              JSONObject()
+                  .put("type", "function_call_output")
+                  .put("call_id", call.callId)
+                  .put("output", toolOutput),
+          )
         }
       }
       chunker.flush()?.let { say(it) }
@@ -940,6 +1137,148 @@ object Engine {
     return result
   }
 
+  // ---- built-in + MCP tools ----
+
+  private fun builtInSpecs(): List<McpToolDef> =
+      listOf(
+          McpToolDef(
+              name = "switch_mode",
+              description = "Switch assistant interaction mode: 'normal', 'translator', or 'dictation'.",
+              inputSchema =
+                  JSONObject()
+                      .put("type", "object")
+                      .put(
+                          "properties",
+                          JSONObject()
+                              .put(
+                                  "mode",
+                                  JSONObject()
+                                      .put("type", "string")
+                                      .put("enum", JSONArray().put("normal").put("translator").put("dictation"))
+                                      .put("description", "Target mode."),
+                              ),
+                      )
+                      .put("required", JSONArray().put("mode")),
+          ),
+          McpToolDef(
+              name = "capture_fresh_photo",
+              description =
+                  "Capture a sharper high-resolution photo from the glasses camera right now (useful for reading small text or saving a crisp photo).",
+              inputSchema = McpClient.defaultObjectSchema(),
+          ),
+          McpToolDef(
+              name = "set_camera_pause",
+              description = "Pause or resume live camera streaming from the glasses to save battery.",
+              inputSchema =
+                  JSONObject()
+                      .put("type", "object")
+                      .put(
+                          "properties",
+                          JSONObject()
+                              .put(
+                                  "paused",
+                                  JSONObject().put("type", "boolean").put("description", "True to pause camera."),
+                              ),
+                      )
+                      .put("required", JSONArray().put("paused")),
+          ),
+      )
+
+  private fun allToolDefs(): List<McpToolDef> = builtInSpecs() + _state.value.mcpTools
+
+  private fun allOpenAiTools(): JSONArray {
+    val arr = JSONArray()
+    for (tool in allToolDefs()) {
+      val params = JSONObject(tool.inputSchema.toString()).apply { remove("\$schema") }
+      arr.put(
+          JSONObject()
+              .put("type", "function")
+              .put("name", tool.name)
+              .put("description", tool.description)
+              .put("parameters", params),
+      )
+    }
+    return arr
+  }
+
+  private fun allGeminiTools(): JSONArray {
+    val arr = JSONArray()
+    for (tool in allToolDefs()) {
+      arr.put(
+          JSONObject()
+              .put("name", tool.name)
+              .put("description", tool.description)
+              .put("parameters", McpClient.sanitizeGeminiSchema(tool.inputSchema)),
+      )
+    }
+    return arr
+  }
+
+  @Volatile private var freshLivePhoto: ByteArray? = null
+  @Volatile private var freshLivePhotoAt: Long = 0L
+
+  private suspend fun executeTool(
+      name: String,
+      args: JSONObject,
+      activePhoto: ByteArray?,
+  ): Pair<String, ByteArray?> {
+    log("Tool: $name")
+    return when (name) {
+      "switch_mode" -> {
+        val next = AssistantMode.fromId(args.optString("mode"))
+        withContext(Dispatchers.Main.immediate) { setMode(next) }
+        "Switched mode to ${next.label}" to null
+      }
+      "set_camera_pause" -> {
+        val paused = args.optBoolean("paused", false)
+        withContext(Dispatchers.Main.immediate) { setCameraPaused(paused) }
+        (if (paused) "Camera paused" else "Camera resumed") to null
+      }
+      "capture_fresh_photo" -> {
+        val fresh = capturePhotoJpeg()
+        if (fresh != null) {
+          freshLivePhoto = fresh
+          freshLivePhotoAt = System.currentTimeMillis()
+          live?.sendFrameNow(fresh)
+          "Captured fresh high-resolution photo from glasses." to fresh
+        } else {
+          "Could not capture a separate photo; continue using current video frame if available." to null
+        }
+      }
+      else -> {
+        val url = _state.value.mcpUrl.trim()
+        if (url.isEmpty()) {
+          "Error: MCP server URL is not configured" to null
+        } else {
+          val token = SecureStore.get(app, MCP_TOKEN_KEY).orEmpty()
+          val recentFresh =
+              freshLivePhoto?.takeIf { System.currentTimeMillis() - freshLivePhotoAt < 15_000L }
+          val photoToSend = activePhoto ?: recentFresh ?: Frames.latestJpeg()
+          try {
+            val res = McpClient.callTool(url, token, name, args, photoToSend)
+            res to null
+          } catch (e: Exception) {
+            "Error calling $name: ${e.message}" to null
+          }
+        }
+      }
+    }
+  }
+
+  private fun modePromptSuffix(): String =
+      when (_state.value.mode) {
+        AssistantMode.NORMAL -> ""
+        AssistantMode.TRANSLATOR ->
+            " TRANSLATOR MODE ACTIVE: act as a fast simultaneous interpreter. Translate speech or visible text directly and concisely without extra commentary. If the user asks to save a translation, call save_translation_card."
+        AssistantMode.DICTATION ->
+            " DICTATION MODE ACTIVE: the user is dictating a note or thought. Do not interrupt or expand with long advice; save it cleanly using send_telegram_note (if MCP is available) and reply with a 2-4 word confirmation."
+      }
+
+  private fun mcpPromptSuffix(): String =
+      if (_state.value.mcpTools.isEmpty()) ""
+      else
+          " External tools are connected (e.g. Telegram notes, translations, long reports). When a glasses photo should be sent to a tool, pass \"${McpClient.PHOTO_BASE64}\" as photo_base64."
+
   private fun instructions(hasImage: Boolean): String {
     val picture =
         if (hasImage) {
@@ -954,7 +1293,9 @@ object Engine {
     return "You are a voice assistant in smart glasses. The user talks to you out loud and your " +
         "answer is read aloud. Answer in the language of the question, briefly and to the " +
         "point: one to three sentences unless asked for more. No lists, markup, emoji or links. " +
-        picture
+        picture +
+        modePromptSuffix() +
+        mcpPromptSuffix()
   }
 
   private fun cleanForSpeech(text: String): String =
@@ -993,10 +1334,13 @@ object Engine {
             callAudio = AudioRouter.isRouted,
             frameSource = { Frames.latestJpeg(LIVE_JPEG_QUALITY) },
             events = events,
+            tools = allGeminiTools(),
+            autoSleepCamera = _state.value.cameraAutoSleep,
+            cameraPausedProvider = { _state.value.cameraPaused },
         )
     events.owner = session
     live = session
-    update { it.copy(phase = Phase.CONNECTING, partial = "") }
+    update { it.copy(phase = Phase.CONNECTING, partial = "", cameraIdle = false) }
     session.start()
   }
 
@@ -1013,7 +1357,7 @@ object Engine {
       liveDrops = 0
       liveTurnDone = true
       log(if (liveAttempt < 2) "Gemini Live connected" else "Gemini Live connected, basic setup")
-      update { it.copy(phase = Phase.LISTENING, error = null) }
+      update { it.copy(phase = Phase.LISTENING, error = null, cameraIdle = false) }
     }
 
     override fun onUserText(delta: String) = onMain {
@@ -1041,6 +1385,24 @@ object Engine {
     override fun onTurnComplete() = onMain { liveTurnDone = true }
 
     override fun onResumeHandle(handle: String) = onMain { liveHandle = handle }
+
+    override fun onCameraIdleChanged(idle: Boolean) = onMain {
+      update { it.copy(cameraIdle = idle) }
+      log(if (idle) "Camera auto-paused (battery saver)" else "Camera resumed")
+    }
+
+    override fun onToolCall(
+        id: String,
+        name: String,
+        args: JSONObject,
+        respond: (JSONObject) -> Unit,
+    ) {
+      scope.launch(Dispatchers.IO) {
+        val currentFrame = Frames.latestJpeg(LIVE_JPEG_QUALITY)
+        val (text, _) = executeTool(name, args, currentFrame)
+        respond(JSONObject().put("result", text))
+      }
+    }
 
     override fun onGoAway() = onMain {
       // The server ends every connection after about ten minutes and says so in advance.
@@ -1120,7 +1482,9 @@ object Engine {
           "and briefly, like a person in conversation: one to three sentences unless asked " +
           "for more. Always answer in the language the user speaks to you. Use the video when " +
           "asked about what is visible, and do not describe it unasked. If what they ask " +
-          "about is not visible or not legible, say so. Respond only to speech addressed to you."
+          "about is not visible or not legible, say so. Respond only to speech addressed to you." +
+          modePromptSuffix() +
+          mcpPromptSuffix()
 
   // ---- plumbing ----
 

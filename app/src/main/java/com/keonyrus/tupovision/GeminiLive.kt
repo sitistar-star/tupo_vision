@@ -44,6 +44,9 @@ class GeminiLive(
     private val callAudio: Boolean,
     private val frameSource: () -> ByteArray?,
     private val events: Events,
+    private val tools: JSONArray = JSONArray(),
+    private val autoSleepCamera: Boolean = true,
+    private val cameraPausedProvider: () -> Boolean = { false },
 ) {
   interface Events {
     fun onReady()
@@ -62,6 +65,17 @@ class GeminiLive(
 
     fun onFrameSent(jpeg: ByteArray)
 
+    fun onCameraIdleChanged(idle: Boolean) {}
+
+    fun onToolCall(
+        id: String,
+        name: String,
+        args: JSONObject,
+        respond: (JSONObject) -> Unit,
+    ) {
+      respond(JSONObject().put("error", "No tool handler"))
+    }
+
     fun onClosed(reason: String, wasReady: Boolean)
 
     fun onLog(message: String)
@@ -79,6 +93,8 @@ class GeminiLive(
     // The API takes at most one video frame per second.
     private const val FRAME_INTERVAL_MS = 1000L
     private const val PREVIEW_EVERY = 5
+    private const val CAMERA_IDLE_MS = 30_000L
+    private const val SPEECH_ENERGY_THRESHOLD = 380
 
     private val client: OkHttpClient by lazy {
       OkHttpClient.Builder()
@@ -92,6 +108,8 @@ class GeminiLive(
   @Volatile private var ready = false
   @Volatile private var stopped = false
   @Volatile private var closedReported = false
+  @Volatile private var lastActivityMs = System.currentTimeMillis()
+  @Volatile private var cameraIdle = false
 
   private val voiceQueue = LinkedBlockingQueue<ByteArray>()
   @Volatile private var track: AudioTrack? = null
@@ -100,6 +118,22 @@ class GeminiLive(
   @Volatile private var playbackEpoch = 0
 
   private val threads = CopyOnWriteArrayList<Thread>()
+
+  fun wakeCamera() {
+    lastActivityMs = System.currentTimeMillis()
+    if (cameraIdle) {
+      cameraIdle = false
+      events.onCameraIdleChanged(false)
+    }
+  }
+
+  fun sendFrameNow(jpeg: ByteArray) {
+    if (!ready || stopped) return
+    wakeCamera()
+    val head = "{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\""
+    socket?.send(head + Base64.encodeToString(jpeg, Base64.NO_WRAP) + "\"}}}")
+    events.onFrameSent(jpeg)
+  }
 
   fun start() {
     val request = Request.Builder().url("$URL?key=$apiKey").build()
@@ -204,6 +238,9 @@ class GeminiLive(
               "sessionResumption",
               if (resumeHandle != null) JSONObject().put("handle", resumeHandle) else JSONObject(),
           )
+      if (tools.length() > 0) {
+        setup.put("tools", JSONArray().put(JSONObject().put("functionDeclarations", tools)))
+      }
     }
     return JSONObject().put("setup", setup).toString()
   }
@@ -212,6 +249,7 @@ class GeminiLive(
     val message = runCatching { JSONObject(text) }.getOrNull() ?: return
     if (message.has("setupComplete")) {
       ready = true
+      wakeCamera()
       events.onReady()
       return
     }
@@ -226,10 +264,50 @@ class GeminiLive(
         }
       }
       val heard = content.optJSONObject("inputTranscription")?.optString("text")
-      if (!heard.isNullOrEmpty()) events.onUserText(heard)
+      if (!heard.isNullOrEmpty()) {
+        wakeCamera()
+        events.onUserText(heard)
+      }
       val said = content.optJSONObject("outputTranscription")?.optString("text")
       if (!said.isNullOrEmpty()) events.onModelText(said)
       if (content.optBoolean("turnComplete")) events.onTurnComplete()
+    }
+    val toolCall = message.optJSONObject("toolCall")
+    if (toolCall != null) {
+      wakeCamera()
+      val calls = toolCall.optJSONArray("functionCalls")
+      if (calls != null) {
+        for (i in 0 until calls.length()) {
+          val fc = calls.optJSONObject(i) ?: continue
+          val id = fc.optString("id")
+          val name = fc.optString("name")
+          val args = fc.optJSONObject("args") ?: JSONObject()
+          if (id.isNotEmpty() && name.isNotEmpty()) {
+            Thread {
+                  events.onToolCall(id, name, args) { responseObj ->
+                    val reply =
+                        JSONObject()
+                            .put(
+                                "toolResponse",
+                                JSONObject()
+                                    .put(
+                                        "functionResponses",
+                                        JSONArray()
+                                            .put(
+                                                JSONObject()
+                                                    .put("id", id)
+                                                    .put("name", name)
+                                                    .put("response", responseObj),
+                                            ),
+                                    ),
+                            )
+                    socket?.send(reply.toString())
+                  }
+                }
+                .start()
+          }
+        }
+      }
     }
     val resumption = message.optJSONObject("sessionResumptionUpdate")
     if (resumption != null) {
@@ -291,6 +369,7 @@ class GeminiLive(
         if (read < 0) break
         if (read == 0 || !ready) continue
         val muted = !bargeIn && speaking
+        if (!muted && hasSpeechEnergy(chunk, read)) wakeCamera()
         val payload = Base64.encodeToString(if (muted) silence else chunk, 0, read, Base64.NO_WRAP)
         socket?.send("$head$payload\"}}}")
       }
@@ -300,6 +379,19 @@ class GeminiLive(
       runCatching { noiseSuppressor?.release() }
       record.release()
     }
+  }
+
+  private fun hasSpeechEnergy(pcm: ByteArray, length: Int): Boolean {
+    var sum = 0L
+    val samples = length / 2
+    if (samples == 0) return false
+    var i = 0
+    while (i + 1 < length) {
+      val sample = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xff)).toShort().toInt()
+      sum += kotlin.math.abs(sample)
+      i += 2
+    }
+    return (sum / samples) >= SPEECH_ENERGY_THRESHOLD
   }
 
   // ---- model voice down ----
@@ -355,6 +447,7 @@ class GeminiLive(
         }
         if (!speaking) {
           speaking = true
+          wakeCamera()
           events.onModelSpeaking(true)
         }
         val epoch = playbackEpoch
@@ -394,6 +487,18 @@ class GeminiLive(
     while (!stopped) {
       Thread.sleep(FRAME_INTERVAL_MS)
       if (!ready) continue
+      if (cameraPausedProvider()) continue
+      if (autoSleepCamera && !speaking && System.currentTimeMillis() - lastActivityMs > CAMERA_IDLE_MS) {
+        if (!cameraIdle) {
+          cameraIdle = true
+          events.onCameraIdleChanged(true)
+        }
+        continue
+      }
+      if (cameraIdle) {
+        cameraIdle = false
+        events.onCameraIdleChanged(false)
+      }
       // Nothing new from the glasses, nothing to send.
       val current = Frames.count
       if (current == lastFrame) {

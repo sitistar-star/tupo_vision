@@ -37,7 +37,7 @@ class Stt(private val context: Context, private val callbacks: Callbacks) {
 
   fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-  fun start(languageTag: String) {
+  fun start(languageTag: String, silenceMs: Long = 900L) {
     val current =
         recognizer
             ?: SpeechRecognizer.createSpeechRecognizer(context).also {
@@ -52,7 +52,7 @@ class Stt(private val context: Context, private val callbacks: Callbacks) {
           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
           putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
           // A hint only; recognizers are free to ignore it.
-          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
         }
     active = true
     current.startListening(intent)

@@ -31,6 +31,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -183,6 +184,7 @@ private fun Screen(
     GlassesSection(state, onGrantPermissions, onInstallMetaAi, onRegister, onUnregister)
     AssistantSection(state)
     if (!state.liveMode) ChatGptSection(state, onSignIn)
+    McpSection(state)
     SettingsSection(state, onNotificationAccess)
     LogSection(state, onCopyLog)
   }
@@ -200,6 +202,18 @@ private fun ConversationSection(state: UiState, onStart: () -> Unit) {
     ) {
       Text(if (state.running) "Stop" else "Start conversation")
     }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      AssistantMode.entries.forEach { m ->
+        FilterChip(
+            selected = state.mode == m,
+            onClick = { Engine.setMode(m) },
+            label = { Text(m.label) },
+        )
+      }
+    }
     if (!ready && !state.running) {
       Text(
           "Finish the steps below first: permissions, linking the glasses, and " +
@@ -207,7 +221,16 @@ private fun ConversationSection(state: UiState, onStart: () -> Unit) {
           style = MaterialTheme.typography.bodySmall,
       )
     }
-    Text(state.phase.label, style = MaterialTheme.typography.titleMedium, color = Accent)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Text(state.phase.label, style = MaterialTheme.typography.titleMedium, color = Accent)
+      if (state.question.isNotEmpty() || state.answer.isNotEmpty()) {
+        TextButton(onClick = { Engine.clearHistory() }) { Text("Clear chat") }
+      }
+    }
     if (state.partial.isNotEmpty()) Text("… ${state.partial}")
     if (state.question.isNotEmpty()) Text("You: ${state.question}")
     if (state.answer.isNotEmpty()) {
@@ -239,6 +262,24 @@ private fun ConversationSection(state: UiState, onStart: () -> Unit) {
               "frame: ${state.frameInfo}",
           style = MaterialTheme.typography.bodySmall,
       )
+      if (state.liveMode) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          val camNote =
+              when {
+                state.cameraPaused -> "Camera paused"
+                state.cameraIdle -> "Camera sleeping (battery saver)"
+                else -> "Camera active"
+              }
+          Text(camNote, style = MaterialTheme.typography.bodySmall)
+          TextButton(onClick = { Engine.setCameraPaused(!state.cameraPaused) }) {
+            Text(if (state.cameraPaused) "Resume camera" else "Pause camera")
+          }
+        }
+      }
       Text(
           "One tap on the temple of the glasses pauses, a second tap resumes.",
           style = MaterialTheme.typography.bodySmall,
@@ -372,11 +413,84 @@ private fun ChatGptSection(state: UiState, onSignIn: () -> Unit) {
 }
 
 @Composable
+private fun McpSection(state: UiState) {
+  Section("3. Telegram / VPS MCP (optional)") {
+    var urlDraft by remember(state.mcpUrl) { mutableStateOf(state.mcpUrl) }
+    var tokenDraft by remember { mutableStateOf("") }
+    Text(
+        "Connect an MCP Streamable HTTP server (such as visor-telegram-mcp) to save notes, " +
+            "photos, translations, and search results directly to Telegram.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    OutlinedTextField(
+        value = urlDraft,
+        onValueChange = { urlDraft = it },
+        label = { Text("MCP Server URL") },
+        placeholder = { Text("https://your-vps.example/mcp") },
+        singleLine = true,
+        enabled = !state.running,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = tokenDraft,
+        onValueChange = { tokenDraft = it },
+        label = {
+          Text(if (state.mcpTokenSet) "Bearer token (saved; enter to replace)" else "Bearer token")
+        },
+        singleLine = true,
+        enabled = !state.running,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Button(
+          onClick = {
+            Engine.setMcpConfig(urlDraft, tokenDraft)
+            tokenDraft = ""
+          },
+          enabled = !state.mcpBusy && urlDraft.isNotBlank() && !state.running,
+      ) {
+        Text(if (state.mcpBusy) "Connecting..." else "Save & Connect")
+      }
+      if (state.mcpUrl.isNotEmpty() || state.mcpTokenSet) {
+        TextButton(
+            onClick = {
+              Engine.clearMcpConfig()
+              urlDraft = ""
+              tokenDraft = ""
+            },
+            enabled = !state.running,
+        ) {
+          Text("Clear")
+        }
+      }
+    }
+    if (state.mcpStatus.isNotEmpty()) {
+      StatusLine(state.mcpTools.isNotEmpty(), state.mcpStatus)
+    }
+    if (state.mcpTools.isNotEmpty()) {
+      Text(
+          "Tools: " + state.mcpTools.joinToString(", ") { it.name },
+          style = MaterialTheme.typography.bodySmall,
+      )
+    }
+  }
+}
+
+@Composable
 private fun SettingsSection(state: UiState, onNotificationAccess: () -> Unit) {
   Section("Settings") {
     Text(
         "Change these while the conversation is stopped; they apply from the next start.",
         style = MaterialTheme.typography.bodySmall,
+    )
+    SettingSwitch(
+        title = "Auto-sleep camera (Live voice)",
+        subtitle = "Pause live camera frames after 30 s of silence to save glasses battery.",
+        checked = state.cameraAutoSleep,
+        enabled = !state.running,
+        onChange = { Engine.setCameraAutoSleep(it) },
     )
     SettingSwitch(
         title = "Standby (experimental)",
