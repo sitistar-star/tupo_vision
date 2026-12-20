@@ -37,8 +37,10 @@ sealed interface StreamEvent {
  * unstored requests, takes text and images but no audio, and rejects sampling parameters.
  */
 object Responses {
-  private const val RESPONSES_URL = "https://api.openai.com/v1/responses"
-  private const val MODELS_URL = "https://api.openai.com/v1/models"
+  const val RESPONSES_URL = "https://api.openai.com/v1/responses"
+  const val MODELS_URL = "https://api.openai.com/v1/models"
+  const val MUSE_RESPONSES_URL = "https://api.meta.ai/v1/responses"
+  const val MUSE_MODELS_URL = "https://api.meta.ai/v1/models"
 
   fun buildInput(
       history: List<Turn>,
@@ -111,11 +113,15 @@ object Responses {
           .put("content", JSONArray().put(JSONObject().put("type", type).put("text", text)))
 
   /** Emits text deltas and any requested function calls when streaming a Responses request. */
-  fun streamEvents(token: String, body: JSONObject): Flow<StreamEvent> = channelFlow {
+  fun streamEvents(
+      token: String,
+      body: JSONObject,
+      endpointUrl: String = RESPONSES_URL,
+  ): Flow<StreamEvent> = channelFlow {
     val connectionRef = AtomicReference<HttpURLConnection?>(null)
     launch(Dispatchers.IO) {
       try {
-        val connection = URL(RESPONSES_URL).openConnection() as HttpURLConnection
+        val connection = URL(endpointUrl).openConnection() as HttpURLConnection
         connectionRef.set(connection)
         connection.requestMethod = "POST"
         connection.doOutput = true
@@ -204,10 +210,10 @@ object Responses {
     }
   }
 
-  /** Model ids this account may use with its plan; empty when the list cannot be read. */
-  suspend fun listModels(token: String): List<String> =
+  /** Model ids this account may use with its plan or key; empty when the list cannot be read. */
+  suspend fun listModels(token: String, modelsUrl: String = MODELS_URL): List<String> =
       withContext(Dispatchers.IO) {
-        val connection = URL(MODELS_URL).openConnection() as HttpURLConnection
+        val connection = URL(modelsUrl).openConnection() as HttpURLConnection
         try {
           connection.connectTimeout = 15000
           connection.readTimeout = 20000

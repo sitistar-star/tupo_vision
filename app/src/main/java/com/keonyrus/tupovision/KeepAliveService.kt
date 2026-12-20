@@ -92,7 +92,7 @@ class KeepAliveService : Service() {
   private fun buildNotification(): Notification {
     val manager = getSystemService(NotificationManager::class.java)
     manager.createNotificationChannel(
-        NotificationChannel(CHANNEL_ID, "Conversation", NotificationManager.IMPORTANCE_LOW).apply {
+        NotificationChannel(CHANNEL_ID, "Диалог", NotificationManager.IMPORTANCE_LOW).apply {
           setShowBadge(false)
         },
     )
@@ -112,12 +112,12 @@ class KeepAliveService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
     return Notification.Builder(this, CHANNEL_ID)
-        .setContentTitle("Tupo Vision is running")
-        .setContentText("In a conversation, or on standby for a gesture")
+        .setContentTitle("Tupo Vision работает")
+        .setContentText("Идёт диалог с очками или режим ожидания жеста")
         .setSmallIcon(R.drawable.ic_stat)
         .setOngoing(true)
         .setContentIntent(open)
-        .addAction(Notification.Action.Builder(null, "Stop", stopAction).build())
+        .addAction(Notification.Action.Builder(null, "Стоп", stopAction).build())
         .setCategory(Notification.CATEGORY_SERVICE)
         .build()
   }

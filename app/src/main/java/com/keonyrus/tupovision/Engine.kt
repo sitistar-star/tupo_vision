@@ -49,23 +49,37 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val DEFAULT_MODEL = "gpt-6.1-sol"
+const val DEFAULT_MUSE_MODEL = "muse-spark-1.3"
 
 /** Shown until the account's own list is read from the API. */
 val FALLBACK_MODELS: List<String> = listOf("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna")
+val MUSE_FALLBACK_MODELS: List<String> =
+    listOf("muse-spark-1.3", "muse-spark-1.3-contributor", "muse-wonder", "muse-ember-1.1")
 
 enum class Phase(val label: String) {
-  IDLE("Stopped"),
-  CONNECTING("Connecting"),
-  LISTENING("Listening"),
-  THINKING("Thinking"),
-  SPEAKING("Speaking"),
-  PAUSED("Paused"),
+  IDLE("Остановлено"),
+  CONNECTING("Подключение"),
+  LISTENING("Слушаю"),
+  THINKING("Думаю"),
+  SPEAKING("Говорю"),
+  PAUSED("Пауза"),
+}
+
+enum class AssistantBackend(val id: String, val label: String) {
+  CHATGPT_PLAN("chatgpt", "ChatGPT (подписка)"),
+  GEMINI_LIVE("gemini", "Gemini Live (живой)"),
+  MUSE_AI("muse", "Muse AI (Meta API)");
+
+  companion object {
+    fun fromId(id: String?): AssistantBackend =
+        entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: CHATGPT_PLAN
+  }
 }
 
 enum class AssistantMode(val id: String, val label: String, val silenceMs: Long) {
-  NORMAL("normal", "Normal", 900L),
-  TRANSLATOR("translator", "Translator", 1200L),
-  DICTATION("dictation", "Dictation", 3200L);
+  NORMAL("normal", "Обычный", 900L),
+  TRANSLATOR("translator", "Переводчик", 1200L),
+  DICTATION("dictation", "Диктофон", 3200L);
 
   companion object {
     fun fromId(id: String?): AssistantMode =
@@ -98,15 +112,26 @@ data class UiState(
     val glassesMic: Boolean = true,
     val photoMode: Boolean = false,
     val wakeWord: String = "",
-    val language: String = "en-US",
-    /** True: live voice through Gemini Live. False: ChatGPT plan with on-phone speech. */
-    val liveMode: Boolean = false,
+    val language: String = "ru-RU",
+    val backend: AssistantBackend = AssistantBackend.CHATGPT_PLAN,
     val geminiKeySet: Boolean = false,
+    val museKeySet: Boolean = false,
+    val museEndpoint: String = Responses.MUSE_RESPONSES_URL,
+    val museModel: String = DEFAULT_MUSE_MODEL,
+    val museModels: List<String> = MUSE_FALLBACK_MODELS,
     val bargeIn: Boolean = true,
     val mode: AssistantMode = AssistantMode.NORMAL,
     val cameraAutoSleep: Boolean = true,
     val cameraIdle: Boolean = false,
     val cameraPaused: Boolean = false,
+    val videoQuality: VideoStreamResolution = VideoStreamResolution.HIGH,
+    val videoFps: Int = 15,
+    val videoFormat: VideoFormatOption = VideoFormatOption.MP4_H264,
+    val recordingDurationSec: Int = 60,
+    val ttsSpeed: Float = 1.1f,
+    val recording: Boolean = false,
+    val recordingElapsedSec: Int = 0,
+    val lastMediaNotice: String = "",
     val mcpUrl: String = "",
     val mcpTokenSet: Boolean = false,
     val mcpTools: List<McpToolDef> = emptyList(),
@@ -119,7 +144,10 @@ data class UiState(
     val mediaAccess: Boolean = false,
     val triggerPackage: String = MediaWatch.DEFAULT_TRIGGER,
     val log: List<String> = emptyList(),
-)
+) {
+  val liveMode: Boolean
+    get() = backend == AssistantBackend.GEMINI_LIVE
+}
 
 /**
  * The whole assistant: glasses session and camera, the listen → ask → speak loop, and the state the
@@ -130,13 +158,15 @@ object Engine {
   private const val TAG = "TupoVision"
   private const val PREFS = "settings"
   private const val META_AI_PACKAGE = "com.facebook.stella"
-  private const val MAX_HISTORY = 6
+  private const val MAX_HISTORY = 12
   private const val MAX_LOG = 200
   private const val MAX_TOOL_ROUNDS = 4
   private const val PHOTO_TIMEOUT_MS = 3000L
   private const val STREAM_WAIT_MS = 10_000L
   private const val GEMINI_KEY = "gemini_api_key"
+  private const val MUSE_KEY = "muse_api_key"
   private const val MCP_TOKEN_KEY = "mcp_auth_token"
+  private const val HISTORY_FILE = "history.json"
   // Lighter than the per-question frame: one of these goes up every second.
   private const val LIVE_JPEG_QUALITY = 65
 
@@ -161,6 +191,7 @@ object Engine {
   private var sessionStarted = false
   private var streaming = false
   private var serviceStarted = false
+  @Volatile private var recorder: VideoRecorder? = null
 
   // Voice
   private var stt: Stt? = null
@@ -184,6 +215,12 @@ object Engine {
     app = application
     val prefs = prefs()
     val savedUrl = prefs.getString("mcp_url", "") ?: ""
+    val savedBackend = prefs.getString("assistant_backend", null)
+    val initialBackend =
+        if (savedBackend != null) AssistantBackend.fromId(savedBackend)
+        else if (prefs.getBoolean("live_mode", false)) AssistantBackend.GEMINI_LIVE
+        else AssistantBackend.CHATGPT_PLAN
+    loadHistory()
     update {
       it.copy(
           signedIn = ChatGptAuth.isSignedIn(app),
@@ -191,16 +228,26 @@ object Engine {
           glassesMic = prefs.getBoolean("glasses_mic", true),
           photoMode = prefs.getBoolean("photo_mode", false),
           wakeWord = prefs.getString("wake_word", "") ?: "",
-          language = prefs.getString("language", null) ?: Locale.getDefault().toLanguageTag(),
+          language = prefs.getString("language", null) ?: "ru-RU",
+          backend = initialBackend,
           geminiKeySet = SecureStore.get(app, GEMINI_KEY) != null,
-          liveMode = prefs.getBoolean("live_mode", false),
+          museKeySet = SecureStore.get(app, MUSE_KEY) != null,
+          museEndpoint = prefs.getString("muse_endpoint", null) ?: Responses.MUSE_RESPONSES_URL,
+          museModel = prefs.getString("muse_model", null) ?: DEFAULT_MUSE_MODEL,
           bargeIn = prefs.getBoolean("barge_in", true),
           mode = AssistantMode.fromId(prefs.getString("assistant_mode", null)),
           cameraAutoSleep = prefs.getBoolean("camera_auto_sleep", true),
+          videoQuality = VideoStreamResolution.fromId(prefs.getString("video_quality", null)),
+          videoFps = prefs.getInt("video_fps", 15).coerceIn(7, 30),
+          videoFormat = VideoFormatOption.fromId(prefs.getString("video_format", null)),
+          recordingDurationSec = prefs.getInt("recording_duration_sec", 60),
+          ttsSpeed = prefs.getFloat("tts_speed", 1.1f).coerceIn(0.6f, 1.8f),
           mcpUrl = savedUrl,
           mcpTokenSet = SecureStore.get(app, MCP_TOKEN_KEY) != null,
           triggerPackage =
               prefs.getString("trigger_package", null) ?: MediaWatch.DEFAULT_TRIGGER,
+          question = history.lastOrNull()?.question.orEmpty(),
+          answer = history.lastOrNull()?.answer.orEmpty(),
       )
     }
     refreshEnvironment()
@@ -390,9 +437,13 @@ object Engine {
     prefs().edit().putString("language", value).apply()
   }
 
-  fun setLiveMode(value: Boolean) {
-    update { it.copy(liveMode = value) }
-    prefs().edit().putBoolean("live_mode", value).apply()
+  fun setBackend(value: AssistantBackend) {
+    update { it.copy(backend = value) }
+    prefs().edit()
+        .putString("assistant_backend", value.id)
+        .putBoolean("live_mode", value == AssistantBackend.GEMINI_LIVE)
+        .apply()
+    log("Ассистент: ${value.label}")
   }
 
   fun setBargeIn(value: Boolean) {
@@ -406,22 +457,78 @@ object Engine {
     if (key.isEmpty()) return
     SecureStore.put(app, GEMINI_KEY, key)
     update { it.copy(geminiKeySet = true) }
-    setLiveMode(true)
-    log("Gemini key saved, live voice is on")
+    setBackend(AssistantBackend.GEMINI_LIVE)
+    log("Ключ Gemini сохранён")
   }
 
   fun clearGeminiKey() {
     if (_state.value.running && _state.value.liveMode) stop()
     SecureStore.put(app, GEMINI_KEY, null)
     update { it.copy(geminiKeySet = false) }
-    setLiveMode(false)
-    log("Gemini key deleted")
+    if (_state.value.backend == AssistantBackend.GEMINI_LIVE) {
+      setBackend(AssistantBackend.CHATGPT_PLAN)
+    }
+    log("Ключ Gemini удалён")
+  }
+
+  /** Ключ Meta Model API (dev.meta.ai) или совместимого Responses API. */
+  fun setMuseKey(value: String) {
+    val key = value.trim()
+    if (key.isEmpty()) return
+    SecureStore.put(app, MUSE_KEY, key)
+    update { it.copy(museKeySet = true) }
+    setBackend(AssistantBackend.MUSE_AI)
+    log("Ключ Muse AI сохранён")
+    refreshMuseModels()
+  }
+
+  fun clearMuseKey() {
+    if (_state.value.running && _state.value.backend == AssistantBackend.MUSE_AI) stop()
+    SecureStore.put(app, MUSE_KEY, null)
+    update { it.copy(museKeySet = false) }
+    if (_state.value.backend == AssistantBackend.MUSE_AI) {
+      setBackend(AssistantBackend.CHATGPT_PLAN)
+    }
+    log("Ключ Muse AI удалён")
+  }
+
+  fun setMuseModel(value: String) {
+    val model = value.trim().ifEmpty { DEFAULT_MUSE_MODEL }
+    update { it.copy(museModel = model) }
+    prefs().edit().putString("muse_model", model).apply()
+  }
+
+  fun setMuseEndpoint(value: String) {
+    val url = value.trim().ifEmpty { Responses.MUSE_RESPONSES_URL }
+    update { it.copy(museEndpoint = url) }
+    prefs().edit().putString("muse_endpoint", url).apply()
+  }
+
+  fun refreshMuseModels() {
+    val key = SecureStore.get(app, MUSE_KEY) ?: return
+    val endpoint = _state.value.museEndpoint.trim()
+    val modelsUrl =
+        if (endpoint.endsWith("/responses")) endpoint.removeSuffix("/responses") + "/models"
+        else Responses.MUSE_MODELS_URL
+    scope.launch {
+      try {
+        val ids = Responses.listModels(key, modelsUrl)
+        if (ids.isNotEmpty()) {
+          update { s ->
+            val merged = (MUSE_FALLBACK_MODELS + ids).distinct()
+            s.copy(museModels = merged)
+          }
+        }
+      } catch (_: Exception) {
+        // Fallback list stays usable if /models is disabled on a custom endpoint.
+      }
+    }
   }
 
   fun setMode(value: AssistantMode) {
     update { it.copy(mode = value) }
     prefs().edit().putString("assistant_mode", value.id).apply()
-    log("Mode: ${value.label}")
+    log("Режим: ${value.label}")
   }
 
   fun setCameraAutoSleep(value: Boolean) {
@@ -432,13 +539,157 @@ object Engine {
   fun setCameraPaused(value: Boolean) {
     update { it.copy(cameraPaused = value) }
     if (!value) live?.wakeCamera()
-    log(if (value) "Camera stream paused" else "Camera stream resumed")
+    log(if (value) "Видеопоток с камеры на паузе" else "Видеопоток с камеры возобновлён")
+  }
+
+  fun setVideoQuality(value: VideoStreamResolution) {
+    update { it.copy(videoQuality = value) }
+    prefs().edit().putString("video_quality", value.id).apply()
+  }
+
+  fun setVideoFps(fps: Int) {
+    val clean = fps.coerceIn(7, 30)
+    update { it.copy(videoFps = clean) }
+    prefs().edit().putInt("video_fps", clean).apply()
+  }
+
+  fun setVideoFormat(value: VideoFormatOption) {
+    update { it.copy(videoFormat = value) }
+    prefs().edit().putString("video_format", value.id).apply()
+  }
+
+  fun setRecordingDurationSec(seconds: Int) {
+    update { it.copy(recordingDurationSec = seconds.coerceAtLeast(0)) }
+    prefs().edit().putInt("recording_duration_sec", seconds.coerceAtLeast(0)).apply()
+  }
+
+  fun setTtsSpeed(speed: Float) {
+    val clean = speed.coerceIn(0.6f, 1.8f)
+    update { it.copy(ttsSpeed = clean) }
+    prefs().edit().putFloat("tts_speed", clean).apply()
   }
 
   fun clearHistory() {
     history.clear()
+    runCatching { java.io.File(app.filesDir, HISTORY_FILE).delete() }
     update { it.copy(question = "", answer = "", partial = "", latencyMs = null) }
-    log("Conversation history cleared")
+    log("История диалога очищена")
+  }
+
+  private fun saveHistory() {
+    runCatching {
+      val arr = JSONArray()
+      for (t in history) {
+        arr.put(JSONObject().put("q", t.question).put("a", t.answer))
+      }
+      java.io.File(app.filesDir, HISTORY_FILE).writeText(arr.toString())
+    }
+  }
+
+  private fun loadHistory() {
+    runCatching {
+      val file = java.io.File(app.filesDir, HISTORY_FILE)
+      if (!file.isFile) return
+      val arr = JSONArray(file.readText())
+      history.clear()
+      for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val q = o.optString("q")
+        val a = o.optString("a")
+        if (q.isNotEmpty() || a.isNotEmpty()) history.addLast(Turn(q, a))
+      }
+      while (history.size > MAX_HISTORY) history.removeFirst()
+    }
+  }
+
+  fun savePhotoToGalleryNow(onDone: ((Boolean) -> Unit)? = null) {
+    if (!streaming) {
+      update { it.copy(lastMediaNotice = "Камера не активна — запустите диалог") }
+      onDone?.invoke(false)
+      return
+    }
+    scope.launch {
+      val jpeg = withContext(Dispatchers.Default) { acquireFrame() }
+      if (jpeg == null) {
+        update { it.copy(lastMediaNotice = "Не удалось получить кадр с очков") }
+        onDone?.invoke(false)
+        return@launch
+      }
+      val uri = withContext(Dispatchers.IO) { MediaGallery.savePhoto(app, jpeg) }
+      val preview = withContext(Dispatchers.Default) { Frames.preview(jpeg) }
+      if (uri != null) {
+        update {
+          it.copy(
+              frame = preview,
+              frameInfo = Frames.info,
+              lastMediaNotice = "Фото сохранено в Pictures/TupoVision",
+          )
+        }
+        log("Фото сохранено в галерею")
+        onDone?.invoke(true)
+      } else {
+        update { it.copy(lastMediaNotice = "Ошибка сохранения фото") }
+        onDone?.invoke(false)
+      }
+    }
+  }
+
+  fun startRecording(durationOverrideSec: Int? = null): Boolean {
+    if (recorder != null) return true
+    if (!streaming) {
+      update { it.copy(lastMediaNotice = "Камера не активна — запустите диалог") }
+      return false
+    }
+    val s = _state.value
+    val maxSec = durationOverrideSec ?: s.recordingDurationSec
+    val rec =
+        VideoRecorder(
+            context = app,
+            targetFps = s.videoFps,
+            formatOption = s.videoFormat,
+            maxDurationSec = maxSec,
+            onProgressSec = { sec ->
+              scope.launch { update { it.copy(recordingElapsedSec = sec) } }
+            },
+            onFinished = { uri, err ->
+              Frames.frameListener = null
+              recorder = null
+              scope.launch {
+                val msg =
+                    if (uri != null) "Видео сохранено в Movies/TupoVision (${s.videoFormat.label})"
+                    else "Запись не сохранена: ${err ?: "ошибка"}"
+                update {
+                  it.copy(
+                      recording = false,
+                      recordingElapsedSec = 0,
+                      lastMediaNotice = msg,
+                  )
+                }
+                log(msg)
+              }
+            },
+        )
+    recorder = rec
+    Frames.frameListener = { bytes, w, h -> rec.offer(bytes, w, h) }
+    rec.start()
+    update {
+      it.copy(
+          recording = true,
+          recordingElapsedSec = 0,
+          lastMediaNotice =
+              if (maxSec > 0) "Идёт запись (${s.videoQuality.label}, ${s.videoFormat.label}, лимит ${maxSec}с)..."
+              else "Идёт запись (${s.videoQuality.label}, ${s.videoFormat.label})...",
+      )
+    }
+    log("Начата запись видео (${s.videoQuality.label}, ${s.videoFps} fps, ${s.videoFormat.label})")
+    return true
+  }
+
+  fun stopRecording() {
+    val rec = recorder ?: return
+    Frames.frameListener = null
+    rec.stop()
+    log("Остановка записи видео...")
   }
 
   fun setMcpConfig(url: String, token: String) {
@@ -456,7 +707,7 @@ object Engine {
       )
     }
     if (cleanUrl.isEmpty()) {
-      update { it.copy(mcpTools = emptyList(), mcpStatus = "MCP disabled") }
+      update { it.copy(mcpTools = emptyList(), mcpStatus = "MCP отключён") }
     } else {
       refreshMcpTools(silent = false)
     }
@@ -466,19 +717,19 @@ object Engine {
     prefs().edit().remove("mcp_url").apply()
     SecureStore.put(app, MCP_TOKEN_KEY, null)
     update {
-      it.copy(mcpUrl = "", mcpTokenSet = false, mcpTools = emptyList(), mcpStatus = "MCP cleared")
+      it.copy(mcpUrl = "", mcpTokenSet = false, mcpTools = emptyList(), mcpStatus = "Настройки MCP очищены")
     }
-    log("MCP configuration cleared")
+    log("Настройки MCP очищены")
   }
 
   fun refreshMcpTools(silent: Boolean = false) {
     val url = _state.value.mcpUrl.trim()
     if (url.isEmpty()) {
-      update { it.copy(mcpTools = emptyList(), mcpStatus = "Enter MCP URL first") }
+      update { it.copy(mcpTools = emptyList(), mcpStatus = "Сначала введите URL MCP-сервера") }
       return
     }
     val token = SecureStore.get(app, MCP_TOKEN_KEY).orEmpty()
-    update { it.copy(mcpBusy = true, mcpStatus = "Connecting...") }
+    update { it.copy(mcpBusy = true, mcpStatus = "Подключение...") }
     scope.launch {
       try {
         val loaded = McpClient.fetchTools(url, token)
@@ -486,20 +737,20 @@ object Engine {
           it.copy(
               mcpTools = loaded,
               mcpBusy = false,
-              mcpStatus = "Connected · ${loaded.size} tools",
+              mcpStatus = "Подключено · инструментов: ${loaded.size}",
           )
         }
-        log("MCP connected: ${loaded.joinToString { t -> t.name }}")
+        log("MCP подключён: ${loaded.joinToString { t -> t.name }}")
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         update {
           it.copy(
               mcpBusy = false,
-              mcpStatus = "MCP error: ${e.message}",
+              mcpStatus = "Ошибка MCP: ${e.message}",
           )
         }
-        if (!silent) log("MCP connection failed: ${e.message}")
+        if (!silent) log("Ошибка подключения MCP: ${e.message}")
       }
     }
   }
@@ -522,21 +773,21 @@ object Engine {
         KeepAliveService.stop(app)
         serviceStarted = false
       }
-      log("Standby off")
+      log("Режим ожидания выключен")
       return
     }
     if (!wearablesReady) {
-      fail("Grant the Bluetooth and microphone permissions first")
+      fail("Сначала выдайте разрешения на Bluetooth и микрофон")
       return
     }
     // Standby follows one audio device, so a car or other headphones cannot set it off.
     val glasses = MediaWatch.bluetoothOutputs(app).firstOrNull()
     if (glasses == null) {
-      fail("Put the glasses on first: standby follows the Bluetooth audio device in use now")
+      fail("Сначала наденьте очки: режим ожидания привязывается к активной Bluetooth-гарнитуре")
       return
     }
     if (!MediaWatch.start(app, _state.value.triggerPackage.trim(), glasses)) {
-      fail("Standby needs notification access. Grant it with the button under the switch.")
+      fail("Для режима ожидания нужен доступ к уведомлениям (кнопка под переключателем).")
       return
     }
     try {
@@ -544,21 +795,21 @@ object Engine {
       serviceStarted = true
     } catch (e: Exception) {
       MediaWatch.stop()
-      fail("Could not start standby: ${e.message}")
+      fail("Не удалось запустить фоновый режим: ${e.message}")
       return
     }
     update { it.copy(standby = true, standbyAudio = glasses) }
-    log("Standby on, watching ${_state.value.triggerPackage.trim()} while music goes to $glasses")
+    log("Режим ожидания включён: ${_state.value.triggerPackage.trim()} → $glasses")
   }
 
   /** Called when the standby gesture arrives from the glasses. */
   fun toggleFromGesture() {
     if (_state.value.running) {
-      log("Gesture: stopping")
+      log("Жест: остановка")
       MediaWatch.beep(starting = false)
       stop()
     } else {
-      log("Gesture: starting")
+      log("Жест: запуск")
       MediaWatch.beep(starting = true)
       start(null)
     }
@@ -579,16 +830,28 @@ object Engine {
    */
   fun start(requestPermission: (suspend (Permission) -> PermissionStatus)?) {
     if (_state.value.running) return
-    if (_state.value.liveMode && !_state.value.geminiKeySet) {
-      fail("Save a Gemini API key first")
-      return
-    }
-    if (!_state.value.liveMode && !_state.value.signedIn) {
-      fail("Sign in to ChatGPT first")
-      return
+    when (_state.value.backend) {
+      AssistantBackend.GEMINI_LIVE -> {
+        if (!_state.value.geminiKeySet) {
+          fail("Сначала сохраните API-ключ Gemini")
+          return
+        }
+      }
+      AssistantBackend.MUSE_AI -> {
+        if (!_state.value.museKeySet) {
+          fail("Сначала сохраните API-ключ Muse AI (dev.meta.ai)")
+          return
+        }
+      }
+      AssistantBackend.CHATGPT_PLAN -> {
+        if (!_state.value.signedIn) {
+          fail("Сначала войдите в ChatGPT")
+          return
+        }
+      }
     }
     if (!wearablesReady) {
-      fail("Grant the Bluetooth and microphone permissions first")
+      fail("Сначала выдайте разрешения на Bluetooth и микрофон")
       return
     }
     update { it.copy(running = true, phase = Phase.CONNECTING, error = null) }
@@ -679,8 +942,14 @@ object Engine {
   }
 
   private fun attachCamera(current: DeviceSession) {
+    val s = _state.value
     current
-        .addCamera(StreamConfiguration(videoQuality = VideoQuality.HIGH, frameRate = 7))
+        .addCamera(
+            StreamConfiguration(
+                videoQuality = s.videoQuality.quality,
+                frameRate = s.videoFps,
+            ),
+        )
         .fold(
             onSuccess = { added ->
               camera = added
@@ -694,24 +963,24 @@ object Engine {
               sessionJobs +=
                   scope.launch {
                     video.errorStream.collect { error ->
-                      log("Video stream error: ${error.description}")
+                      log("Ошибка видеопотока: ${error.description}")
                     }
                   }
               video.start().onFailure { error, _ ->
-                log("Video stream did not start: ${error.description}")
+                log("Видеопоток не запустился: ${error.description}")
               }
-              // Voice still works if the picture never arrives; say so and carry on without it.
+              // Голос продолжает работать даже без видеопотока.
               sessionJobs +=
                   scope.launch {
                     delay(STREAM_WAIT_MS)
                     if (_state.value.running && !streaming && !voiceActive) {
-                      log("No video from the glasses after 10 seconds, continuing without it")
+                      log("Видео с очков не пришло за 10 с — продолжаю только голосом")
                       startVoice()
                     }
                   }
             },
             onFailure = { error, _ ->
-              fail("Glasses camera unavailable: ${error.description}")
+              fail("Камера очков недоступна: ${error.description}")
               shutdown()
             },
         )
@@ -724,11 +993,10 @@ object Engine {
         streaming = true
         resumeIfReady()
       }
-      // A single tap on the temple pauses the stream and a second one resumes it; the
-      // conversation follows, which makes the tap a hands-free pause button.
+      // Одиночный тап по дужке ставит поток и диалог на паузу, второй — возобновляет.
       StreamState.PAUSED -> {
         streaming = false
-        pauseVoice("Paused. Tap the temple to continue")
+        pauseVoice("Пауза. Нажмите на дужку для продолжения")
       }
       StreamState.STOPPED,
       StreamState.CLOSED -> streaming = false
@@ -753,6 +1021,7 @@ object Engine {
     liveAttempt = 0
     liveDrops = 0
     liveTurnDone = true
+    stopRecording()
     AudioRouter.disable(app)
     sessionJobs.forEach { it.cancel() }
     sessionJobs.clear()
@@ -763,9 +1032,8 @@ object Engine {
     session = null
     sessionStarted = false
     streaming = false
-    history.clear()
     Frames.reset()
-    // In standby the service stays up, waiting for the next gesture.
+    // В режиме ожидания сервис остаётся активным для жеста с очков.
     if (serviceStarted && !_state.value.standby) {
       KeepAliveService.stop(app)
       serviceStarted = false
@@ -794,19 +1062,20 @@ object Engine {
       val settings = _state.value
       val routed = settings.glassesMic && AudioRouter.enable(app)
       if (settings.glassesMic && !routed) {
-        log("Glasses microphone unavailable over Bluetooth, using the phone microphone")
+        log("Микрофон очков недоступен по Bluetooth — используется микрофон телефона")
       }
       if (!voiceActive) return@launch
 
-      val speech = tts ?: Tts(app) { ok -> if (!ok) log("Text-to-speech failed to start") }.also { tts = it }
+      val speech =
+          tts ?: Tts(app) { ok -> if (!ok) log("Не удалось запустить синтезатор речи") }.also { tts = it }
       withTimeoutOrNull(3000) { while (!speech.ready) delay(50) }
-      if (!speech.configure(speechLanguage(), routed)) {
-        log("The phone has no text-to-speech voice for ${speechLanguage()}")
+      if (!speech.configure(speechLanguage(), routed, settings.ttsSpeed)) {
+        log("На телефоне нет голоса TTS для ${speechLanguage()}")
       }
 
       val recognizer = stt ?: Stt(app, sttCallbacks).also { stt = it }
       if (!recognizer.isAvailable()) {
-        fail("This phone has no speech recognition service")
+        fail("На телефоне нет службы распознавания речи")
         shutdown()
         return@launch
       }
@@ -943,6 +1212,19 @@ object Engine {
         clearHistory()
         if (ru) "История очищена." else "History cleared."
       }
+      q in setOf("сделай фото", "сфотографируй", "сохрани фото", "take a photo") -> {
+        savePhotoToGalleryNow()
+        if (ru) "Делаю снимок и сохраняю в галерею." else "Taking photo."
+      }
+      q in setOf("начни запись", "запиши видео", "включи запись", "start recording") -> {
+        val ok = startRecording()
+        if (ok) (if (ru) "Запись видео начата." else "Recording started.")
+        else (if (ru) "Камера не готова." else "Camera not ready.")
+      }
+      q in setOf("останови запись", "стоп запись", "stop recording") -> {
+        stopRecording()
+        if (ru) "Запись остановлена." else "Recording stopped."
+      }
       else -> null
     }
   }
@@ -981,10 +1263,13 @@ object Engine {
 
     try {
       val settings = _state.value
+      val useMuse = settings.backend == AssistantBackend.MUSE_AI
+      val activeModel = if (useMuse) settings.museModel else settings.model
+      val endpointUrl = if (useMuse) settings.museEndpoint else Responses.RESPONSES_URL
       val tools = allOpenAiTools()
       val input = Responses.buildInput(history.toList(), question, activePhoto)
       var forceRefresh = false
-      var effort: String? = "low"
+      var effort: String? = if (useMuse) null else "low"
 
       for (round in 0 until MAX_TOOL_ROUNDS) {
         val roundText = StringBuilder()
@@ -993,16 +1278,22 @@ object Engine {
         while (true) {
           tries += 1
           try {
-            val token = ChatGptAuth.accessToken(app, forceRefresh)
+            val token =
+                if (useMuse) {
+                  SecureStore.get(app, MUSE_KEY)
+                      ?: throw IllegalStateException("Ключ Muse AI не найден")
+                } else {
+                  ChatGptAuth.accessToken(app, forceRefresh)
+                }
             val body =
                 Responses.buildBodyFromInput(
-                    model = settings.model,
+                    model = activeModel,
                     instructions = instructions(activePhoto != null),
                     input = input,
                     reasoningEffort = effort,
                     tools = tools,
                 )
-            Responses.streamEvents(token, body).collect { event ->
+            Responses.streamEvents(token, body, endpointUrl).collect { event ->
               when (event) {
                 is StreamEvent.TextDelta -> {
                   roundText.append(event.text)
@@ -1016,7 +1307,7 @@ object Engine {
             break
           } catch (e: ApiException) {
             val canRetry = tries < 3 && roundText.isEmpty() && toolCalls.isEmpty()
-            if (canRetry && e.status == 401) {
+            if (!useMuse && canRetry && e.status == 401) {
               forceRefresh = true
               continue
             }
@@ -1070,20 +1361,22 @@ object Engine {
       if (text.isNotEmpty()) {
         history.addLast(Turn(question, text))
         while (history.size > MAX_HISTORY) history.removeFirst()
+        saveHistory()
       }
       awaitSpeechEnd()
     } catch (e: CancellationException) {
       throw e
     } catch (e: AuthException) {
-      fail(e.message ?: "Sign in to ChatGPT")
+      fail(e.message ?: "Войдите в ChatGPT")
       update { it.copy(signedIn = ChatGptAuth.isSignedIn(app)) }
       shutdown()
       return
     } catch (e: Exception) {
       val limit = e is ApiException && e.status == 429
+      val prefix = if (_state.value.backend == AssistantBackend.MUSE_AI) "Muse AI" else "ChatGPT"
       fail(
-          if (limit) "ChatGPT plan limit reached. See chatgpt.com/settings/usage"
-          else "ChatGPT request failed: ${e.message}",
+          if (limit) "Лимит $prefix исчерпан (${e.message})"
+          else "Ошибка запроса $prefix: ${e.message}",
       )
       tts?.speak(spokenError(limit))
       awaitSpeechEnd()
@@ -1132,7 +1425,7 @@ object Engine {
                   is PhotoData.HEIC -> Frames.heicToJpeg(photo.data)
                 }
           }
-          .onFailure { error, _ -> log("Photo from the glasses: ${error.description}") }
+          .onFailure { error, _ -> log("Фото с очков: ${error.description}") }
     }
     return result
   }
@@ -1164,6 +1457,33 @@ object Engine {
               name = "capture_fresh_photo",
               description =
                   "Capture a sharper high-resolution photo from the glasses camera right now (useful for reading small text or saving a crisp photo).",
+              inputSchema = McpClient.defaultObjectSchema(),
+          ),
+          McpToolDef(
+              name = "save_photo_to_gallery",
+              description = "Take a photo with the glasses camera and save it to the phone's gallery (Pictures/TupoVision).",
+              inputSchema = McpClient.defaultObjectSchema(),
+          ),
+          McpToolDef(
+              name = "start_video_recording",
+              description = "Start recording MP4 video from the glasses camera onto the phone using the configured quality, format, and duration limit.",
+              inputSchema =
+                  JSONObject()
+                      .put("type", "object")
+                      .put(
+                          "properties",
+                          JSONObject()
+                              .put(
+                                  "duration_seconds",
+                                  JSONObject()
+                                      .put("type", "integer")
+                                      .put("description", "Optional recording duration limit in seconds (0 for unlimited)."),
+                              ),
+                      ),
+          ),
+          McpToolDef(
+              name = "stop_video_recording",
+              description = "Stop the current MP4 video recording and save it to the phone's gallery.",
               inputSchema = McpClient.defaultObjectSchema(),
           ),
           McpToolDef(
@@ -1222,17 +1542,17 @@ object Engine {
       args: JSONObject,
       activePhoto: ByteArray?,
   ): Pair<String, ByteArray?> {
-    log("Tool: $name")
+    log("Инструмент: $name")
     return when (name) {
       "switch_mode" -> {
         val next = AssistantMode.fromId(args.optString("mode"))
         withContext(Dispatchers.Main.immediate) { setMode(next) }
-        "Switched mode to ${next.label}" to null
+        "Режим переключён на ${next.label}" to null
       }
       "set_camera_pause" -> {
         val paused = args.optBoolean("paused", false)
         withContext(Dispatchers.Main.immediate) { setCameraPaused(paused) }
-        (if (paused) "Camera paused" else "Camera resumed") to null
+        (if (paused) "Камера поставлена на паузу" else "Камера возобновлена") to null
       }
       "capture_fresh_photo" -> {
         val fresh = capturePhotoJpeg()
@@ -1240,10 +1560,39 @@ object Engine {
           freshLivePhoto = fresh
           freshLivePhotoAt = System.currentTimeMillis()
           live?.sendFrameNow(fresh)
-          "Captured fresh high-resolution photo from glasses." to fresh
+          "Сделан чёткий снимок с камеры очков." to fresh
         } else {
-          "Could not capture a separate photo; continue using current video frame if available." to null
+          "Не удалось сделать отдельный снимок; используйте текущий видеокадр." to null
         }
+      }
+      "save_photo_to_gallery" -> {
+        val jpeg = capturePhotoJpeg() ?: activePhoto ?: Frames.latestJpeg()
+        if (jpeg == null) {
+          "Камера очков недоступна для снимка." to null
+        } else {
+          val uri = withContext(Dispatchers.IO) { MediaGallery.savePhoto(app, jpeg) }
+          if (uri != null) {
+            withContext(Dispatchers.Main.immediate) {
+              update { it.copy(lastMediaNotice = "Фото сохранено в Pictures/TupoVision") }
+            }
+            "Фото сохранено в галерею телефона." to jpeg
+          } else {
+            "Не удалось сохранить фото в галерею." to null
+          }
+        }
+      }
+      "start_video_recording" -> {
+        val sec = if (args.has("duration_seconds")) args.optInt("duration_seconds", -1) else -1
+        val started =
+            withContext(Dispatchers.Main.immediate) {
+              startRecording(if (sec >= 0) sec else null)
+            }
+        (if (started) "Запись видео начата." else "Не удалось начать запись — камера не активна.") to
+            null
+      }
+      "stop_video_recording" -> {
+        withContext(Dispatchers.Main.immediate) { stopRecording() }
+        "Запись видео остановлена и сохраняется в галерею." to null
       }
       else -> {
         val url = _state.value.mcpUrl.trim()
